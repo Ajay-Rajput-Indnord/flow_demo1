@@ -1,0 +1,66 @@
+from datetime import datetime, timezone
+
+from sqlalchemy import DDL, DateTime, Integer, String, Text, event
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Tenant(Base):
+    """Tenant configuration. Lives only in the database of its own data region."""
+    __tablename__ = "tenants"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    name: Mapped[str] = mapped_column(String(200))
+    domain: Mapped[str] = mapped_column(String(253), unique=True)
+    region: Mapped[str] = mapped_column(String(2))
+    branding_logo_url: Mapped[str | None] = mapped_column(String(2048))
+    branding_primary_color: Mapped[str | None] = mapped_column(String(7))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    created_by: Mapped[str] = mapped_column(String(100))
+    record_hash: Mapped[str] = mapped_column(String(64))  # detects later alteration of the row
+
+
+class AuditEntry(Base):
+    """Append-only, server-timestamped audit trail (stored in the tenant's region)."""
+    __tablename__ = "audit_trail"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    actor: Mapped[str] = mapped_column(String(100))
+    action: Mapped[str] = mapped_column(String(50))
+    tenant_id: Mapped[str] = mapped_column(String(36))
+    detail: Mapped[str] = mapped_column(Text)
+    prev_hash: Mapped[str] = mapped_column(String(64))
+    entry_hash: Mapped[str] = mapped_column(String(64))
+
+
+class DirectoryEntry(Base):
+    """Global routing index: tenant id/domain -> region only. No tenant data."""
+    __tablename__ = "tenant_directory"
+    tenant_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    domain: Mapped[str] = mapped_column(String(253), unique=True)
+    region: Mapped[str] = mapped_column(String(2))
+
+
+def _guard(table: str, ops: str) -> list[DDL]:
+    """Database-level refusal of the given operations, so the app (or anyone with SQL access
+    short of dropping triggers) cannot rewrite history."""
+    msg = f"{table} is append-only"
+    sqlite = [DDL(f"CREATE TRIGGER IF NOT EXISTS {table}_no_{op.lower()} BEFORE {op} ON {table} "
+                  f"BEGIN SELECT RAISE(ABORT, '{msg}'); END").execute_if(dialect="sqlite") for op in ops.split()]
+    pg = [DDL(f"CREATE OR REPLACE FUNCTION {table}_guard() RETURNS trigger AS $$ BEGIN "
+              f"RAISE EXCEPTION '{msg}'; END $$ LANGUAGE plpgsql").execute_if(dialect="postgresql"),
+          DDL(f"CREATE TRIGGER {table}_guard BEFORE {' OR '.join(ops.split())} ON {table} "
+              f"FOR EACH ROW EXECUTE FUNCTION {table}_guard()").execute_if(dialect="postgresql")]
+    return sqlite + pg
+
+
+for _d in _guard("audit_trail", "UPDATE DELETE"):
+    event.listen(AuditEntry.__table__, "after_create", _d)
+for _d in _guard("tenants", "DELETE"):
+    event.listen(Tenant.__table__, "after_create", _d)
