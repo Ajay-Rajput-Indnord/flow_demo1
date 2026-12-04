@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import DDL, DateTime, Integer, String, Text, event
+from sqlalchemy import DDL, DateTime, Integer, String, Text, UniqueConstraint, event
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -29,6 +29,7 @@ class Tenant(Base):
 class AuditEntry(Base):
     """Append-only, server-timestamped audit trail (stored in the tenant's region)."""
     __tablename__ = "audit_trail"
+    __table_args__ = (UniqueConstraint("tenant_id", "prev_hash"),)  # one successor per entry: no forked chains
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     actor: Mapped[str] = mapped_column(String(100))
@@ -37,6 +38,45 @@ class AuditEntry(Base):
     detail: Mapped[str] = mapped_column(Text)
     prev_hash: Mapped[str] = mapped_column(String(64))
     entry_hash: Mapped[str] = mapped_column(String(64))
+
+
+class UnblindedFlag(Base):
+    """Marks a trial, document type or field as unblinded and names the roles allowed to see it."""
+    __tablename__ = "unblinded_flags"
+    __table_args__ = (UniqueConstraint("tenant_id", "target_type", "target_ref"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(36), index=True)
+    target_type: Mapped[str] = mapped_column(String(20))  # trial | document_type | field
+    target_ref: Mapped[str] = mapped_column(String(200))
+    unblinded_roles: Mapped[str] = mapped_column(Text)  # JSON list, sorted
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_by: Mapped[str] = mapped_column(String(100))
+    signer_name: Mapped[str] = mapped_column(String(200))  # printed name of the person who flagged
+    signer_meaning: Mapped[str] = mapped_column(String(50))  # what the flagging act means
+    record_hash: Mapped[str] = mapped_column(String(64))
+
+
+class SigningCredential(Base):
+    """One credential per user per tenant; user ID is unique, never reassigned, and the row is immutable."""
+    __tablename__ = "signing_credentials"
+    __table_args__ = (UniqueConstraint("tenant_id", "user_id"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(String(36))
+    user_id: Mapped[str] = mapped_column(String(100))
+    salt: Mapped[str] = mapped_column(String(64))
+    password_hash: Mapped[str] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SigningLockout(Base):
+    """Failed-attempt counter and lockout, kept apart so the credential row can stay immutable."""
+    __tablename__ = "signing_lockouts"
+    __table_args__ = (UniqueConstraint("tenant_id", "user_id"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(String(36))
+    user_id: Mapped[str] = mapped_column(String(100))
+    failed_count: Mapped[int] = mapped_column(Integer, default=0)
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class DirectoryEntry(Base):
@@ -62,5 +102,9 @@ def _guard(table: str, ops: str) -> list[DDL]:
 
 for _d in _guard("audit_trail", "UPDATE DELETE"):
     event.listen(AuditEntry.__table__, "after_create", _d)
-for _d in _guard("tenants", "DELETE"):
+for _d in _guard("tenants", "UPDATE DELETE"):
     event.listen(Tenant.__table__, "after_create", _d)
+for _d in _guard("unblinded_flags", "UPDATE DELETE"):
+    event.listen(UnblindedFlag.__table__, "after_create", _d)
+for _d in _guard("signing_credentials", "UPDATE DELETE"):
+    event.listen(SigningCredential.__table__, "after_create", _d)
