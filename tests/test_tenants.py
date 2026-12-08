@@ -137,7 +137,7 @@ def test_list_and_export(env):
     client.post("/tenants", json=body("US", "b.example.com"), headers=ADMIN)
     assert len(client.get("/tenants", headers=ADMIN).json()) == 2
     j = client.get(f"/tenants/{tid}/export", headers=ADMIN).json()
-    assert j["tenant"]["region"] == "EU" and j["integrity"]["intact"] and len(j["audit_trail"]) == 1
+    assert j["tenant"]["region"] == "EU" and j["integrity"]["intact"] and len(j["audit_trail"]) == 2  # tenant.create + roles.defaults
     t = client.get(f"/tenants/{tid}/export?format=text", headers=ADMIN)
     assert "Data region: EU" in t.text and "tenant.create" in t.text and "intact" in t.text
     assert client.get(f"/tenants/{tid}/export").status_code == 401
