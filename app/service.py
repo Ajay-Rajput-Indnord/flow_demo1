@@ -9,9 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 from . import credentials
 from .integrity import GENESIS, entry_hash, flag_hash, iso, tenant_hash
-from .models import (AuditEntry, Base, DirectoryEntry, Role, SigningCredential, SigningLockout, SsoConfig, Tenant,
-                     UnblindedFlag, User, UserTombstone)
-from .roles import DEFAULT_ROLES
+from .models import AuditEntry, Base, DirectoryEntry, SigningCredential, SigningLockout, Tenant, UnblindedFlag
 from .regions import Region, RegionRouter
 
 
@@ -28,26 +26,6 @@ class FlagExists(Exception):
 
 
 class CredentialExists(Exception):
-    pass
-
-
-class RoleNotFound(Exception):
-    pass
-
-
-class UserExists(Exception):
-    pass
-
-
-class UserNotFound(Exception):
-    pass
-
-
-class UserAlreadyRemoved(Exception):
-    pass
-
-
-class SsoNotConfigured(Exception):
     pass
 
 
@@ -75,9 +53,7 @@ class TenantService:
         for r in Region:
             Base.metadata.create_all(router.engine(r), tables=[Tenant.__table__, AuditEntry.__table__,
                                                          UnblindedFlag.__table__, SigningCredential.__table__,
-                                                         SigningLockout.__table__, Role.__table__,
-                                                         SsoConfig.__table__, User.__table__,
-                                                         UserTombstone.__table__])
+                                                         SigningLockout.__table__])
 
     def create(self, *, actor: str, name: str, domain: str, region: Region,
                logo_url: str | None, primary_color: str | None) -> Tenant:
@@ -101,10 +77,6 @@ class TenantService:
                                detail=json.dumps({"name": name, "domain": domain, "region": region.value}))
                 a.entry_hash = entry_hash(a, GENESIS)
                 s.add(a)
-                for role, perms in DEFAULT_ROLES.items():  # default roles, same transaction as the tenant
-                    s.add(Role(tenant_id=tenant_id, name=role, version=1, permissions=json.dumps(sorted(perms)),
-                               created_at=datetime.now(timezone.utc), created_by=actor))
-                _append_audit(s, tenant_id, actor, "roles.defaults", {"roles": sorted(DEFAULT_ROLES)})
             with Session(self.router.engine(region)) as s:
                 return s.get(Tenant, tenant_id)
         except Exception:
@@ -233,95 +205,3 @@ class TenantService:
                     lock.failed_count, lock.locked_until = 0, None
         if reject:  # raised after the transaction commits so the failure record persists
             raise reject
-
-    # --- roles -----------------------------------------------------------------------------------
-
-    def _engine(self, tenant_id: str) -> Engine:
-        return self.router.engine(Region(self.get(tenant_id).region))
-
-    @staticmethod
-    def _current_roles(s: Session, tenant_id: str) -> dict[str, Role]:
-        out: dict[str, Role] = {}
-        for r in s.scalars(select(Role).where(Role.tenant_id == tenant_id).order_by(Role.version)):
-            out[r.name] = r  # later versions overwrite earlier ones
-        return out
-
-    def list_roles(self, tenant_id: str) -> list[Role]:
-        with Session(self._engine(tenant_id)) as s:
-            return sorted(self._current_roles(s, tenant_id).values(), key=lambda r: r.name)
-
-    def update_role(self, tenant_id: str, actor: str, name: str, permissions: list[str]) -> Role:
-        """Append a new version of an existing role, with its audit entry, in one transaction."""
-        perms = sorted(set(permissions))
-        try:
-            with Session(self._engine(tenant_id), expire_on_commit=False) as s, s.begin():
-                cur = self._current_roles(s, tenant_id).get(name)
-                if cur is None:
-                    raise RoleNotFound(name)
-                new = Role(tenant_id=tenant_id, name=name, version=cur.version + 1,
-                           permissions=json.dumps(perms), created_at=datetime.now(timezone.utc), created_by=actor)
-                s.add(new)
-                _append_audit(s, tenant_id, actor, "role.update",
-                              {"role": name, "version": new.version, "old": json.loads(cur.permissions),
-                               "new": perms})
-                return new
-        except IntegrityError:  # concurrent update took the same version
-            raise RoleNotFound(name)
-
-    # --- SSO -------------------------------------------------------------------------------------
-
-    def configure_sso(self, tenant_id: str, actor: str, protocol: str, issuer: str, sso_url: str,
-                      client_id: str | None) -> SsoConfig:
-        with Session(self._engine(tenant_id), expire_on_commit=False) as s, s.begin():
-            last = s.scalars(select(SsoConfig).where(SsoConfig.tenant_id == tenant_id)
-                             .order_by(SsoConfig.version.desc()).limit(1)).first()
-            c = SsoConfig(tenant_id=tenant_id, version=(last.version + 1) if last else 1, protocol=protocol,
-                          issuer=issuer, sso_url=sso_url, client_id=client_id,
-                          created_at=datetime.now(timezone.utc), created_by=actor)
-            s.add(c)
-            _append_audit(s, tenant_id, actor, "sso.configure",
-                          {"version": c.version, "protocol": protocol, "issuer": issuer, "mfa_required": True})
-            return c
-
-    def get_sso(self, tenant_id: str) -> SsoConfig:
-        with Session(self._engine(tenant_id)) as s:
-            c = s.scalars(select(SsoConfig).where(SsoConfig.tenant_id == tenant_id)
-                          .order_by(SsoConfig.version.desc()).limit(1)).first()
-        if c is None:
-            raise SsoNotConfigured(tenant_id)
-        return c
-
-    # --- users -----------------------------------------------------------------------------------
-
-    def create_user(self, tenant_id: str, actor: str, idp_subject: str) -> User:
-        """The platform generates the user ID. A subject already linked, including to a removed user,
-        is refused (the unique constraint also covers concurrent creates)."""
-        try:
-            with Session(self._engine(tenant_id), expire_on_commit=False) as s, s.begin():
-                u = User(id=str(uuid.uuid4()), tenant_id=tenant_id, idp_subject=idp_subject,
-                         created_at=datetime.now(timezone.utc), created_by=actor)
-                s.add(u)
-                _append_audit(s, tenant_id, actor, "user.create", {"user_id": u.id, "idp_subject": idp_subject})
-                return u
-        except IntegrityError:
-            raise UserExists(idp_subject)
-
-    def list_users(self, tenant_id: str) -> list[tuple[User, UserTombstone | None]]:
-        with Session(self._engine(tenant_id)) as s:
-            tombs = {t.user_id: t for t in s.scalars(select(UserTombstone)
-                                                     .where(UserTombstone.tenant_id == tenant_id))}
-            return [(u, tombs.get(u.id)) for u in s.scalars(select(User).where(User.tenant_id == tenant_id)
-                                                           .order_by(User.created_at, User.id))]
-
-    def remove_user(self, tenant_id: str, actor: str, user_id: str) -> None:
-        try:
-            with Session(self._engine(tenant_id)) as s, s.begin():
-                u = s.get(User, user_id)
-                if u is None or u.tenant_id != tenant_id:
-                    raise UserNotFound(user_id)
-                s.add(UserTombstone(user_id=user_id, tenant_id=tenant_id, removed_by=actor,
-                                    removed_at=datetime.now(timezone.utc)))
-                s.flush()
-                _append_audit(s, tenant_id, actor, "user.remove", {"user_id": user_id})
-        except IntegrityError:
-            raise UserAlreadyRemoved(user_id)

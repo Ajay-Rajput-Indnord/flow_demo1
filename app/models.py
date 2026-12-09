@@ -79,55 +79,6 @@ class SigningLockout(Base):
     locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
-class Role(Base):
-    """Role definition, versioned: a change appends a new version, so history is never rewritten."""
-    __tablename__ = "roles"
-    __table_args__ = (UniqueConstraint("tenant_id", "name", "version"),)
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    tenant_id: Mapped[str] = mapped_column(String(36), index=True)
-    name: Mapped[str] = mapped_column(String(50))
-    version: Mapped[int] = mapped_column(Integer)
-    permissions: Mapped[str] = mapped_column(Text)  # JSON list, sorted
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-    created_by: Mapped[str] = mapped_column(String(100))
-
-
-class SsoConfig(Base):
-    """Identity-provider configuration, versioned. MFA is always required, so it is not a column."""
-    __tablename__ = "sso_configs"
-    __table_args__ = (UniqueConstraint("tenant_id", "version"),)
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    tenant_id: Mapped[str] = mapped_column(String(36), index=True)
-    version: Mapped[int] = mapped_column(Integer)
-    protocol: Mapped[str] = mapped_column(String(10))  # saml | oidc
-    issuer: Mapped[str] = mapped_column(String(2048))
-    sso_url: Mapped[str] = mapped_column(String(2048))
-    client_id: Mapped[str | None] = mapped_column(String(200))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-    created_by: Mapped[str] = mapped_column(String(100))
-
-
-class User(Base):
-    """Platform user: system-generated immutable ID linked to one IdP subject. Rows are never
-    updated or deleted, so neither the ID nor the subject link can be reused or reassigned."""
-    __tablename__ = "users"
-    __table_args__ = (UniqueConstraint("tenant_id", "idp_subject"),)
-    id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    tenant_id: Mapped[str] = mapped_column(String(36), index=True)
-    idp_subject: Mapped[str] = mapped_column(String(255))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-    created_by: Mapped[str] = mapped_column(String(100))
-
-
-class UserTombstone(Base):
-    """Removal marker: the user's ID and subject link stay reserved forever."""
-    __tablename__ = "user_tombstones"
-    user_id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    tenant_id: Mapped[str] = mapped_column(String(36))
-    removed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-    removed_by: Mapped[str] = mapped_column(String(100))
-
-
 class DirectoryEntry(Base):
     """Global routing index: tenant id/domain -> region only. No tenant data."""
     __tablename__ = "tenant_directory"
@@ -157,6 +108,3 @@ for _d in _guard("unblinded_flags", "UPDATE DELETE"):
     event.listen(UnblindedFlag.__table__, "after_create", _d)
 for _d in _guard("signing_credentials", "UPDATE DELETE"):
     event.listen(SigningCredential.__table__, "after_create", _d)
-for _t in ("roles", "sso_configs", "users", "user_tombstones"):
-    for _d in _guard(_t, "UPDATE DELETE"):
-        event.listen(Base.metadata.tables[_t], "after_create", _d)

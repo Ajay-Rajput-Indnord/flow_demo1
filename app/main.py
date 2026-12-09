@@ -6,14 +6,13 @@ from typing import Annotated, Literal
 
 from fastapi.responses import PlainTextResponse
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator
 
 from .auth import AuthError, Principal, source_allowed, verify_token
 from .integrity import iso
 from .credentials import MIN_LENGTH
 from .regions import Region, RegionRouter
-from .service import (CredentialExists, DomainTaken, FlagExists, RoleNotFound, SignatureRejected, SsoNotConfigured,
-                      TenantNotFound, TenantService, UserAlreadyRemoved, UserExists, UserNotFound)
+from .service import CredentialExists, DomainTaken, SignatureRejected, FlagExists, TenantNotFound, TenantService
 
 DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$")
 
@@ -84,53 +83,6 @@ def flag_out(f) -> UnblindedFlagOut:
                             signer_meaning=f.signer_meaning)
 
 
-class RoleOut(BaseModel):
-    name: str
-    version: int
-    permissions: list[str]
-
-
-class RoleUpdate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    permissions: list[Annotated[str, Field(pattern=r"^[a-z][a-z0-9_.]{1,59}$")]] = Field(min_length=1, max_length=100)
-
-
-class SsoIn(BaseModel):
-    """IdP settings. MFA is always required and is not a setting (extra fields are refused)."""
-    model_config = ConfigDict(extra="forbid")
-    protocol: Literal["saml", "oidc"]
-    issuer: str = Field(min_length=1, max_length=2048)
-    sso_url: str = Field(max_length=2048, pattern=r"^https://[^\s]+$")
-    client_id: str | None = Field(default=None, min_length=1, max_length=200)
-
-    @model_validator(mode="after")
-    def oidc_needs_client(self):
-        if self.protocol == "oidc" and not self.client_id:
-            raise ValueError("client_id is required for oidc")
-        return self
-
-
-class SsoOut(BaseModel):
-    version: int
-    protocol: str
-    issuer: str
-    sso_url: str
-    client_id: str | None
-    mfa_required: bool = True
-
-
-class UserCreate(BaseModel):
-    model_config = ConfigDict(extra="forbid")  # the platform user ID is never caller-supplied
-    idp_subject: str = Field(min_length=1, max_length=255)
-
-
-class UserOut(BaseModel):
-    user_id: str
-    idp_subject: str
-    status: Literal["active", "removed"]
-    created_at: datetime
-
-
 class AuditOut(BaseModel):
     occurred_at: datetime
     actor: str
@@ -173,14 +125,6 @@ def create_app(service: TenantService | None = None, *, auth_secret: bytes | Non
 
     def require_admin(who: Principal = Depends(admin_principal)) -> str:
         return who.user_id
-
-    def user_out(u, tomb=None) -> UserOut:
-        return UserOut(user_id=u.id, idp_subject=u.idp_subject, status="removed" if tomb else "active",
-                       created_at=u.created_at)
-
-    def sso_out(c) -> SsoOut:
-        return SsoOut(version=c.version, protocol=c.protocol, issuer=c.issuer, sso_url=c.sso_url,
-                      client_id=c.client_id)
 
     @app.post("/tenants", response_model=TenantOut, status_code=201)
     def create_tenant(body: TenantCreate, actor: str = Depends(require_admin),
@@ -225,19 +169,12 @@ def create_app(service: TenantService | None = None, *, auth_secret: bytes | Non
         try:
             t, entries, check = s.get(tenant_id), s.audit(tenant_id), s.verify(tenant_id)
             flags = s.list_flags(tenant_id)
-            roles = [RoleOut(name=r.name, version=r.version, permissions=json.loads(r.permissions))
-                     for r in s.list_roles(tenant_id)]
-            users = [user_out(u, tb) for u, tb in s.list_users(tenant_id)]
-            try:
-                sso = sso_out(s.get_sso(tenant_id))
-            except SsoNotConfigured:
-                sso = None
         except TenantNotFound:
             raise HTTPException(404, "tenant not found")
         audit = [AuditOut(occurred_at=a.occurred_at, actor=a.actor, action=a.action, detail=a.detail)
                  for a in entries]
         if format == "json":
-            return {"tenant": to_out(t), "roles": roles, "sso": sso, "users": users, "unblinded_flags": [flag_out(f) for f in flags],
+            return {"tenant": to_out(t), "unblinded_flags": [flag_out(f) for f in flags],
                     "audit_trail": audit, "integrity": check, "record_hash": t.record_hash,
                     "unblinded_flag_hashes": {f.id: f.record_hash for f in flags}, "audit_entry_hashes": [a.entry_hash for a in entries]}
         lines = [f"Tenant {t.id}", f"Name: {t.name}", f"Domain: {t.domain}", f"Data region: {t.region}",
@@ -248,9 +185,6 @@ def create_app(service: TenantService | None = None, *, auth_secret: bytes | Non
         lines += [f"  {f.target_type} {f.target_ref}  roles: {', '.join(json.loads(f.unblinded_roles))}  "
                   f"{f.signer_meaning} {iso(f.created_at)} by {f.signer_name} ({f.created_by})  hash {f.record_hash}" for f in flags]
         lines += ["  (none)"] if not flags else []
-        lines += ["", "Roles:"] + [f"  {r.name} v{r.version}: {', '.join(r.permissions)}" for r in roles]
-        lines += ["", "SSO: " + (f"{sso.protocol} {sso.issuer} (MFA required)" if sso else "not configured"),
-                  "", "Users:"] + [f"  {u.user_id}  {u.idp_subject}  {u.status}" for u in users]
         lines += ["", "Audit trail:"]
         lines += [f"  {iso(a.occurred_at)}  {a.actor}  {a.action}  {a.detail}" for a in entries]
         return PlainTextResponse("\n".join(lines) + "\n")
@@ -292,65 +226,5 @@ def create_app(service: TenantService | None = None, *, auth_secret: bytes | Non
             return [flag_out(f) for f in s.list_flags(tenant_id)]
         except TenantNotFound:
             raise HTTPException(404, "tenant not found")
-
-    @app.get("/tenants/{tenant_id}/roles", response_model=list[RoleOut])
-    def list_roles(tenant_id: str, actor: str = Depends(require_admin), s: TenantService = Depends(svc)):
-        try:
-            return [RoleOut(name=r.name, version=r.version, permissions=json.loads(r.permissions))
-                    for r in s.list_roles(tenant_id)]
-        except TenantNotFound:
-            raise HTTPException(404, "tenant not found")
-
-    @app.put("/tenants/{tenant_id}/roles/{name}", response_model=RoleOut)
-    def update_role(tenant_id: str, name: str, body: RoleUpdate, actor: str = Depends(require_admin),
-                    s: TenantService = Depends(svc)):
-        try:
-            r = s.update_role(tenant_id, actor, name, body.permissions)
-        except (TenantNotFound, RoleNotFound):
-            raise HTTPException(404, "tenant or role not found")
-        return RoleOut(name=r.name, version=r.version, permissions=json.loads(r.permissions))
-
-    @app.put("/tenants/{tenant_id}/sso", response_model=SsoOut)
-    def configure_sso(tenant_id: str, body: SsoIn, actor: str = Depends(require_admin),
-                      s: TenantService = Depends(svc)):
-        try:
-            return sso_out(s.configure_sso(tenant_id, actor, body.protocol, body.issuer, body.sso_url,
-                                           body.client_id))
-        except TenantNotFound:
-            raise HTTPException(404, "tenant not found")
-
-    @app.get("/tenants/{tenant_id}/sso", response_model=SsoOut)
-    def get_sso(tenant_id: str, actor: str = Depends(require_admin), s: TenantService = Depends(svc)):
-        try:
-            return sso_out(s.get_sso(tenant_id))
-        except (TenantNotFound, SsoNotConfigured):
-            raise HTTPException(404, "tenant or SSO configuration not found")
-
-    @app.post("/tenants/{tenant_id}/users", response_model=UserOut, status_code=201)
-    def create_user(tenant_id: str, body: UserCreate, actor: str = Depends(require_admin),
-                    s: TenantService = Depends(svc)):
-        try:
-            return user_out(s.create_user(tenant_id, actor, body.idp_subject))
-        except TenantNotFound:
-            raise HTTPException(404, "tenant not found")
-        except UserExists:
-            raise HTTPException(409, "identity provider subject already linked to a user")
-
-    @app.get("/tenants/{tenant_id}/users", response_model=list[UserOut])
-    def list_users(tenant_id: str, actor: str = Depends(require_admin), s: TenantService = Depends(svc)):
-        try:
-            return [user_out(u, t) for u, t in s.list_users(tenant_id)]
-        except TenantNotFound:
-            raise HTTPException(404, "tenant not found")
-
-    @app.delete("/tenants/{tenant_id}/users/{user_id}", status_code=204)
-    def remove_user(tenant_id: str, user_id: str, actor: str = Depends(require_admin),
-                    s: TenantService = Depends(svc)):
-        try:
-            s.remove_user(tenant_id, actor, user_id)
-        except (TenantNotFound, UserNotFound):
-            raise HTTPException(404, "tenant or user not found")
-        except UserAlreadyRemoved:
-            raise HTTPException(409, "user already removed")
 
     return app

@@ -20,10 +20,9 @@ class Principal:
     name: str = ""  # printed name from the verified identity token
 
 
-def issue_token(secret: bytes, user_id: str, roles: list[str], ttl: int = 900, name: str = "",
-                mfa: bool = True) -> str:
+def issue_token(secret: bytes, user_id: str, roles: list[str], ttl: int = 900, name: str = "") -> str:
     body = base64.urlsafe_b64encode(json.dumps({"sub": user_id, "roles": roles, "name": name,
-                                                "mfa": mfa, "exp": int(time.time()) + ttl}).encode()).decode()
+                                                "exp": int(time.time()) + ttl}).encode()).decode()
     return f"{body}.{hmac.new(secret, body.encode(), hashlib.sha256).hexdigest()}"
 
 
@@ -35,8 +34,6 @@ def verify_token(secret: bytes, token: str) -> Principal:
         claims = json.loads(base64.urlsafe_b64decode(body))
         if claims["exp"] < time.time() or not claims["sub"]:
             raise AuthError("expired")
-        if claims.get("mfa") is not True:  # fail closed: SSO session without MFA is not a session
-            raise AuthError("mfa required")
         return Principal(claims["sub"], frozenset(claims["roles"]), claims.get("name", ""))
     except AuthError:
         raise
