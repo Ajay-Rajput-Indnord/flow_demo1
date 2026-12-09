@@ -40,6 +40,46 @@ class AuditEntry(Base):
     entry_hash: Mapped[str] = mapped_column(String(64))
 
 
+class IdpConfig(Base):
+    """Tenant identity-provider configuration. Append-only: a change adds a version, newest wins."""
+    __tablename__ = "idp_configs"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(String(36), index=True)
+    protocol: Mapped[str] = mapped_column(String(10))  # oidc (saml is not yet supported)
+    issuer: Mapped[str] = mapped_column(String(500))
+    audience: Mapped[str] = mapped_column(String(500))  # OIDC client id
+    public_key_pem: Mapped[str] = mapped_column(Text)  # IdP signing key used to verify ID tokens
+    algorithm: Mapped[str] = mapped_column(String(10))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_by: Mapped[str] = mapped_column(String(100))
+    record_hash: Mapped[str] = mapped_column(String(64))
+
+
+class User(Base):
+    """A platform user. The ID is system-generated and never changes; the IdP subject link is fixed
+    at creation. Rows are never updated or deleted: removal is a UserTombstone, so IDs and links
+    can never be reused."""
+    __tablename__ = "users"
+    __table_args__ = (UniqueConstraint("tenant_id", "idp_subject"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(36), index=True)
+    idp_subject: Mapped[str] = mapped_column(String(255))
+    display_name: Mapped[str] = mapped_column(String(200))
+    roles: Mapped[str] = mapped_column(Text)  # JSON list, sorted
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_by: Mapped[str] = mapped_column(String(100))
+    record_hash: Mapped[str] = mapped_column(String(64))
+
+
+class UserTombstone(Base):
+    """Marks a user as removed; the user row (and so the ID and IdP link) is retained."""
+    __tablename__ = "user_tombstones"
+    user_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(36), index=True)
+    removed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    removed_by: Mapped[str] = mapped_column(String(100))
+
+
 class UnblindedFlag(Base):
     """Marks a trial, document type or field as unblinded and names the roles allowed to see it."""
     __tablename__ = "unblinded_flags"
@@ -108,3 +148,6 @@ for _d in _guard("unblinded_flags", "UPDATE DELETE"):
     event.listen(UnblindedFlag.__table__, "after_create", _d)
 for _d in _guard("signing_credentials", "UPDATE DELETE"):
     event.listen(SigningCredential.__table__, "after_create", _d)
+for _t in (IdpConfig, User, UserTombstone):
+    for _d in _guard(_t.__tablename__, "UPDATE DELETE"):
+        event.listen(_t.__table__, "after_create", _d)

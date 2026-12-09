@@ -37,3 +37,14 @@ def flag_hash(f) -> str:
     return _digest({"id": f.id, "tenant_id": f.tenant_id, "type": f.target_type, "ref": f.target_ref,
                     "roles": f.unblinded_roles, "created_at": iso(f.created_at), "created_by": f.created_by,
                     "signer_name": f.signer_name, "signer_meaning": f.signer_meaning})
+
+
+def idp_hash(c) -> str:
+    return _digest({"tenant_id": c.tenant_id, "protocol": c.protocol, "issuer": c.issuer,
+                    "audience": c.audience, "key": c.public_key_pem, "alg": c.algorithm,
+                    "created_at": iso(c.created_at), "created_by": c.created_by})
+
+
+def user_hash(u) -> str:
+    return _digest({"id": u.id, "tenant_id": u.tenant_id, "subject": u.idp_subject, "name": u.display_name,
+                    "roles": u.roles, "created_at": iso(u.created_at), "created_by": u.created_by})
