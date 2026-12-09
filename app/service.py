@@ -8,8 +8,9 @@ from sqlalchemy.orm import Session
 from datetime import datetime, timedelta, timezone
 
 from . import credentials
-from .integrity import GENESIS, entry_hash, flag_hash, iso, tenant_hash
-from .models import AuditEntry, Base, DirectoryEntry, SigningCredential, SigningLockout, Tenant, UnblindedFlag
+from .integrity import GENESIS, entry_hash, flag_hash, idp_hash, iso, tenant_hash, user_hash
+from .models import (AuditEntry, Base, DirectoryEntry, IdpConfig, SigningCredential, SigningLockout, Tenant,
+                     UnblindedFlag, User, UserTombstone)
 from .regions import Region, RegionRouter
 
 
@@ -18,6 +19,14 @@ class DomainTaken(Exception):
 
 
 class TenantNotFound(Exception):
+    pass
+
+
+class UserConflict(Exception):
+    """The IdP subject is already linked to a current or removed user."""
+
+
+class UserNotFound(Exception):
     pass
 
 
@@ -53,7 +62,8 @@ class TenantService:
         for r in Region:
             Base.metadata.create_all(router.engine(r), tables=[Tenant.__table__, AuditEntry.__table__,
                                                          UnblindedFlag.__table__, SigningCredential.__table__,
-                                                         SigningLockout.__table__])
+                                                         SigningLockout.__table__, IdpConfig.__table__, User.__table__,
+                                                         UserTombstone.__table__])
 
     def create(self, *, actor: str, name: str, domain: str, region: Region,
                logo_url: str | None, primary_color: str | None) -> Tenant:
@@ -115,6 +125,13 @@ class TenantService:
         for f in self.list_flags(tenant_id):
             if flag_hash(f) != f.record_hash:
                 problems.append(f"unblinded flag {f.id} altered")
+        for u, _ in self.list_users(tenant_id):
+            if user_hash(u) != u.record_hash:
+                problems.append(f"user {u.id} altered")
+        with Session(self._engine(tenant_id)) as s:
+            for c in s.scalars(select(IdpConfig).where(IdpConfig.tenant_id == tenant_id)):
+                if idp_hash(c) != c.record_hash:
+                    problems.append(f"identity provider config {c.id} altered")
         if tenant_hash(t) != t.record_hash:
             problems.append("tenant record altered")
         prev = GENESIS
@@ -205,3 +222,74 @@ class TenantService:
                     lock.failed_count, lock.locked_until = 0, None
         if reject:  # raised after the transaction commits so the failure record persists
             raise reject
+
+    # --- identity provider and users -------------------------------------------------------------
+
+    def _engine(self, tenant_id: str) -> Engine:
+        return self.router.engine(Region(self.get(tenant_id).region))
+
+    def configure_idp(self, tenant_id: str, actor: str, *, protocol: str, issuer: str, audience: str,
+                      public_key_pem: str, algorithm: str) -> IdpConfig:
+        with Session(self._engine(tenant_id), expire_on_commit=False) as s, s.begin():
+            c = IdpConfig(tenant_id=tenant_id, protocol=protocol, issuer=issuer, audience=audience,
+                          public_key_pem=public_key_pem, algorithm=algorithm,
+                          created_at=datetime.now(timezone.utc), created_by=actor)
+            c.record_hash = idp_hash(c)
+            s.add(c)
+            _append_audit(s, tenant_id, actor, "idp.configure",
+                          {"protocol": protocol, "issuer": issuer, "audience": audience,
+                           "algorithm": algorithm, "mfa_required": True})
+            return c
+
+    def current_idp(self, tenant_id: str) -> IdpConfig | None:
+        with Session(self._engine(tenant_id)) as s:
+            c = s.scalars(select(IdpConfig).where(IdpConfig.tenant_id == tenant_id)
+                          .order_by(IdpConfig.id.desc()).limit(1)).first()
+        return c if c and idp_hash(c) == c.record_hash else None  # altered config fails closed
+
+    def create_user(self, tenant_id: str, actor: str, idp_subject: str, display_name: str,
+                    roles: list[str]) -> User:
+        """New platform ID (uuid4). Rejected if the subject is linked to any user, current or removed."""
+        try:
+            with Session(self._engine(tenant_id), expire_on_commit=False) as s, s.begin():
+                u = User(id=str(uuid.uuid4()), tenant_id=tenant_id, idp_subject=idp_subject,
+                         display_name=display_name, roles=json.dumps(sorted(set(roles))),
+                         created_at=datetime.now(timezone.utc), created_by=actor)
+                u.record_hash = user_hash(u)
+                s.add(u)
+                s.flush()
+                _append_audit(s, tenant_id, actor, "user.create",
+                              {"user_id": u.id, "idp_subject": idp_subject, "roles": json.loads(u.roles)})
+                return u
+        except IntegrityError:
+            raise UserConflict(idp_subject)
+
+    def remove_user(self, tenant_id: str, actor: str, user_id: str) -> None:
+        try:
+            with Session(self._engine(tenant_id)) as s, s.begin():
+                u = s.get(User, user_id)
+                if u is None or u.tenant_id != tenant_id:
+                    raise UserNotFound(user_id)
+                s.add(UserTombstone(user_id=user_id, tenant_id=tenant_id,
+                                    removed_at=datetime.now(timezone.utc), removed_by=actor))
+                _append_audit(s, tenant_id, actor, "user.remove", {"user_id": user_id})
+        except IntegrityError:
+            raise UserNotFound(user_id)  # already removed
+
+    def list_users(self, tenant_id: str) -> list[tuple[User, UserTombstone | None]]:
+        with Session(self._engine(tenant_id)) as s:
+            return [(u, s.get(UserTombstone, u.id)) for u in
+                    s.scalars(select(User).where(User.tenant_id == tenant_id).order_by(User.created_at))]
+
+    def user_for_subject(self, tenant_id: str, subject: str) -> User | None:
+        """The active, untampered user linked to this IdP subject, else None."""
+        with Session(self._engine(tenant_id)) as s:
+            u = s.scalars(select(User).where(User.tenant_id == tenant_id, User.idp_subject == subject)).first()
+            if u is None or s.get(UserTombstone, u.id) is not None or user_hash(u) != u.record_hash:
+                return None
+            return u
+
+    def record_signin(self, tenant_id: str, actor: str, ok: bool, reason: str = "") -> None:
+        with Session(self._engine(tenant_id)) as s, s.begin():
+            _append_audit(s, tenant_id, actor, "signin.success" if ok else "signin.failed",
+                          {} if ok else {"reason": reason})

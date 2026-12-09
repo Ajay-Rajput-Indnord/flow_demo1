@@ -8,11 +8,12 @@ from fastapi.responses import PlainTextResponse
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 
-from .auth import AuthError, Principal, source_allowed, verify_token
+from .auth import AuthError, Principal, issue_token, source_allowed, verify_token
+from .sso import SsoError, validate_id_token
 from .integrity import iso
 from .credentials import MIN_LENGTH
 from .regions import Region, RegionRouter
-from .service import CredentialExists, DomainTaken, SignatureRejected, FlagExists, TenantNotFound, TenantService
+from .service import CredentialExists, DomainTaken, UserConflict, UserNotFound, SignatureRejected, FlagExists, TenantNotFound, TenantService
 
 DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$")
 
@@ -83,6 +84,41 @@ def flag_out(f) -> UnblindedFlagOut:
                             signer_meaning=f.signer_meaning)
 
 
+class IdpIn(BaseModel):
+    protocol: Literal["oidc"]  # SAML is not yet supported; rejected by validation
+    issuer: str = Field(min_length=1, max_length=500)
+    audience: str = Field(min_length=1, max_length=500)
+    public_key_pem: str = Field(min_length=1, max_length=10000)
+    algorithm: Literal["RS256", "ES256"] = "RS256"
+
+
+class UserCreate(BaseModel):
+    idp_subject: str = Field(min_length=1, max_length=255)
+    display_name: str = Field(min_length=1, max_length=200)
+    roles: list[Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{1,49}$")]] = Field(default=[], max_length=50)
+
+
+class UserOut(BaseModel):
+    id: str
+    idp_subject: str
+    display_name: str
+    roles: list[str]
+    created_at: datetime
+    created_by: str
+    removed_at: datetime | None = None
+    removed_by: str | None = None
+
+
+def user_out(u, tomb=None) -> UserOut:
+    return UserOut(id=u.id, idp_subject=u.idp_subject, display_name=u.display_name, roles=json.loads(u.roles),
+                   created_at=u.created_at, created_by=u.created_by,
+                   removed_at=tomb.removed_at if tomb else None, removed_by=tomb.removed_by if tomb else None)
+
+
+class SsoSessionIn(BaseModel):
+    id_token: str = Field(min_length=1, max_length=10000)
+
+
 class AuditOut(BaseModel):
     occurred_at: datetime
     actor: str
@@ -150,6 +186,68 @@ def create_app(service: TenantService | None = None, *, auth_secret: bytes | Non
                     for a in s.audit(tenant_id)]
         except TenantNotFound:
             raise HTTPException(404, "tenant not found")
+
+    @app.put("/tenants/{tenant_id}/idp", status_code=204)
+    def configure_idp(tenant_id: str, body: IdpIn, actor: str = Depends(require_admin),
+                      s: TenantService = Depends(svc)):
+        try:
+            s.configure_idp(tenant_id, actor, protocol=body.protocol, issuer=body.issuer,
+                            audience=body.audience, public_key_pem=body.public_key_pem,
+                            algorithm=body.algorithm)
+        except TenantNotFound:
+            raise HTTPException(404, "tenant not found")
+
+    @app.post("/tenants/{tenant_id}/users", response_model=UserOut, status_code=201)
+    def create_user(tenant_id: str, body: UserCreate, actor: str = Depends(require_admin),
+                    s: TenantService = Depends(svc)):
+        try:
+            return user_out(s.create_user(tenant_id, actor, body.idp_subject, body.display_name, body.roles))
+        except TenantNotFound:
+            raise HTTPException(404, "tenant not found")
+        except UserConflict:
+            raise HTTPException(409, "IdP subject is already linked to a current or removed user")
+
+    @app.get("/tenants/{tenant_id}/users", response_model=list[UserOut])
+    def list_users(tenant_id: str, actor: str = Depends(require_admin), s: TenantService = Depends(svc)):
+        try:
+            return [user_out(u, t) for u, t in s.list_users(tenant_id)]
+        except TenantNotFound:
+            raise HTTPException(404, "tenant not found")
+
+    @app.delete("/tenants/{tenant_id}/users/{user_id}", status_code=204)
+    def remove_user(tenant_id: str, user_id: str, actor: str = Depends(require_admin),
+                    s: TenantService = Depends(svc)):
+        """Tombstones the user; the platform ID and IdP link stay reserved forever."""
+        try:
+            s.remove_user(tenant_id, actor, user_id)
+        except (TenantNotFound, UserNotFound):
+            raise HTTPException(404, "tenant or active user not found")
+
+    @app.post("/tenants/{tenant_id}/sso/session")
+    def sso_session(tenant_id: str, body: SsoSessionIn, request: Request, s: TenantService = Depends(svc)):
+        """Exchange an IdP ID token (SSO + MFA) for a short-lived platform session token."""
+        if not source_allowed(request.client.host if request.client else None, networks):
+            raise HTTPException(403, "request source not permitted")
+        denied = HTTPException(401, "sign-in required")
+        try:
+            cfg = s.current_idp(tenant_id)
+        except TenantNotFound:
+            raise denied
+        if cfg is None:
+            raise denied
+        try:
+            subject = validate_id_token(body.id_token, issuer=cfg.issuer, audience=cfg.audience,
+                                        public_key_pem=cfg.public_key_pem, algorithm=cfg.algorithm)
+        except SsoError as e:
+            s.record_signin(tenant_id, "unknown", False, str(e))
+            raise denied
+        user = s.user_for_subject(tenant_id, subject)
+        if user is None:
+            s.record_signin(tenant_id, "unknown", False, "no active user linked to subject")
+            raise denied
+        s.record_signin(tenant_id, user.id, True)
+        return {"token": issue_token(secret, user.id, json.loads(user.roles), name=user.display_name),
+                "user_id": user.id}
 
     @app.get("/tenants", response_model=list[TenantOut])
     def list_tenants(actor: str = Depends(require_admin), s: TenantService = Depends(svc)):
