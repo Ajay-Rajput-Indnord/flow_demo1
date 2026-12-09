@@ -17,10 +17,11 @@ class AuthError(Exception):
 class Principal:
     user_id: str
     roles: frozenset[str]
+    name: str = ""  # printed name from the verified identity token
 
 
-def issue_token(secret: bytes, user_id: str, roles: list[str], ttl: int = 900) -> str:
-    body = base64.urlsafe_b64encode(json.dumps({"sub": user_id, "roles": roles,
+def issue_token(secret: bytes, user_id: str, roles: list[str], ttl: int = 900, name: str = "") -> str:
+    body = base64.urlsafe_b64encode(json.dumps({"sub": user_id, "roles": roles, "name": name,
                                                 "exp": int(time.time()) + ttl}).encode()).decode()
     return f"{body}.{hmac.new(secret, body.encode(), hashlib.sha256).hexdigest()}"
 
@@ -33,7 +34,7 @@ def verify_token(secret: bytes, token: str) -> Principal:
         claims = json.loads(base64.urlsafe_b64decode(body))
         if claims["exp"] < time.time() or not claims["sub"]:
             raise AuthError("expired")
-        return Principal(claims["sub"], frozenset(claims["roles"]))
+        return Principal(claims["sub"], frozenset(claims["roles"]), claims.get("name", ""))
     except AuthError:
         raise
     except Exception as e:
